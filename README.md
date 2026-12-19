@@ -35,8 +35,11 @@ it at `http://127.0.0.1:1234/v1` (the address can be changed in the left panel; 
 treated as `127.0.0.1`, which avoids a two-second IPv6 delay on Windows) and adds:
 
 - an **AI opinion** column: *Safe*, *Caution* or *Keep*, with a one-line reason;
-- **Ask AI about N shown items**: sends the items in the current list (up to 200, in batches of 15);
+- **Ask AI about: N shown**: sends the items in the current list (up to 200, in batches of 15);
+- **Ask AI about: N ticked**: sends every ticked item, in all categories;
 - **Ask AI about this** in the right-click menu: a longer explanation of one item.
+
+If the model said *Keep* or *Caution* about anything you ticked, the remove dialog says so.
 
 The model only gives opinions. It never ticks or removes anything, and items the rules lock stay
 locked whatever it says. It sees the path, size, date and why the item was listed, as JSON data;

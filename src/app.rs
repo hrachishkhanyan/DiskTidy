@@ -898,7 +898,8 @@ impl App {
                     ui.separator();
                     let pending: Vec<usize> =
                         self.view.iter().copied().filter(|&i| !self.opinions.contains_key(&self.cands[i].path)).take(200).collect();
-                    let label = format!("Ask AI about {} shown items", pending.len());
+                    ui.label("Ask AI about:");
+                    let label = format!("{} shown", pending.len());
                     if ui
                         .add_enabled(!busy && !pending.is_empty(), egui::Button::new(label))
                         .on_hover_text(
@@ -908,6 +909,22 @@ impl App {
                         .clicked()
                     {
                         self.start_ai(ctx, pending, false);
+                    }
+                    let ticked: Vec<usize> = (0..self.cands.len())
+                        .filter(|&i| self.cands[i].checked && !self.opinions.contains_key(&self.cands[i].path))
+                        .collect();
+                    if ui
+                        .add_enabled(
+                            !busy && !ticked.is_empty(),
+                            egui::Button::new(format!("{} ticked", ticked.len())),
+                        )
+                        .on_hover_text(
+                            "Sends every ticked item without an opinion yet, in all categories, to the local model. \
+                             Use Cancel at the top to stop early.",
+                        )
+                        .clicked()
+                    {
+                        self.start_ai(ctx, ticked, false);
                     }
                 }
 
@@ -1242,6 +1259,13 @@ impl App {
         }
         let (n, size) = self.ticked();
         let all_copies = self.fully_ticked_groups();
+        let ai_count = |v: Verdict| {
+            self.cands
+                .iter()
+                .filter(|c| c.checked && self.opinions.get(&c.path).is_some_and(|o| o.verdict == v))
+                .count()
+        };
+        let (ai_keep, ai_caution) = (ai_count(Verdict::Keep), ai_count(Verdict::Caution));
         let ticked: Vec<&str> = self
             .cands
             .iter()
@@ -1280,6 +1304,23 @@ impl App {
                 ui.label(
                     RichText::new(format!(
                         "Warning: in {all_copies} duplicate group(s) every copy is ticked, so no copy will be left."
+                    ))
+                    .color(ui.visuals().warn_fg_color),
+                );
+            }
+            if ai_keep + ai_caution > 0 {
+                ui.add_space(4.0);
+                let mut parts = Vec::new();
+                if ai_keep > 0 {
+                    parts.push(format!("Keep for {ai_keep}"));
+                }
+                if ai_caution > 0 {
+                    parts.push(format!("Caution for {ai_caution}"));
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "The AI advisor said {} of the ticked items. Sort by \"AI opinion\" to see them.",
+                        parts.join(" and ")
                     ))
                     .color(ui.visuals().warn_fg_color),
                 );
