@@ -18,6 +18,8 @@ pub enum Cat {
     DevArtifact,
     LogDump,
     Environment,
+    /// Model downloads and package/tool caches, offered as whole folders.
+    Redownload,
     /// Large folders that no other rule explains. Shown for review, never ticked in bulk.
     BigFolder,
     /// Duplicate copies that belong to an environment, package folder or app. Shown, never tickable.
@@ -25,7 +27,7 @@ pub enum Cat {
 }
 
 impl Cat {
-    pub const ALL: [Cat; 10] = [
+    pub const ALL: [Cat; 11] = [
         Cat::Large,
         Cat::Old,
         Cat::Duplicate,
@@ -33,6 +35,7 @@ impl Cat {
         Cat::OldDownload,
         Cat::DevArtifact,
         Cat::Environment,
+        Cat::Redownload,
         Cat::LogDump,
         Cat::BigFolder,
         Cat::InUseDuplicate,
@@ -52,6 +55,7 @@ impl Cat {
             Cat::DevArtifact => "Dev build folders",
             Cat::LogDump => "Logs & crash dumps",
             Cat::Environment => "Environments",
+            Cat::Redownload => "Re-downloadable caches",
             Cat::InUseDuplicate => "Duplicates in use",
             Cat::BigFolder => "Unexplained big folders",
         }
@@ -72,6 +76,11 @@ impl Cat {
             Cat::Environment => {
                 "Conda environments and Python virtual environments, as whole folders. If you no longer use one, \
                  removing the whole folder frees its space safely (for conda, `conda env remove -n NAME` does the same)."
+            }
+            Cat::Redownload => {
+                "Downloaded models (Hugging Face, PyTorch, LM Studio) and package or tool caches (~\\.cache, pip, npm, \
+                 Gradle, Maven, NuGet, Cargo, Expo), each as a whole folder. Programs download what they need again, \
+                 which costs time and bandwidth."
             }
             Cat::BigFolder => {
                 "Folders holding a lot of space that no other rule explains. Each byte is counted once, in the \
@@ -140,13 +149,18 @@ mod ctx {
 
 // Marks on a folder from the files directly inside it.
 mod mark {
-    pub const CACHEDIR_TAG: u8 = 1; // Cargo target dirs and other caches
-    pub const PYVENV: u8 = 2;
-    pub const DOTNET_PROJECT: u8 = 4;
-    pub const CONDA_META: u8 = 8; // has a conda-meta subfolder: a conda environment
-    pub const CONDA_BASE: u8 = 16; // has a condabin subfolder: the conda installation itself
-    pub const HAS_EXE: u8 = 32;
-    pub const HAS_DLL: u8 = 64;
+    pub const CACHEDIR_TAG: u16 = 1; // Cargo target dirs and other caches
+    pub const PYVENV: u16 = 2;
+    pub const DOTNET_PROJECT: u16 = 4;
+    pub const CONDA_META: u16 = 8; // has a conda-meta subfolder: a conda environment
+    pub const CONDA_BASE: u16 = 16; // has a condabin subfolder: the conda installation itself
+    pub const HAS_EXE: u16 = 32;
+    pub const HAS_DLL: u16 = 64;
+    pub const UPROJECT: u16 = 128; // has a .uproject file: an Unreal Engine project
+    pub const UNITY_ASSETS: u16 = 256; // has an Assets subfolder
+    pub const UNITY_SETTINGS: u16 = 512; // has a ProjectSettings subfolder
+    pub const UNITY: u16 = UNITY_ASSETS | UNITY_SETTINGS;
+    pub const REDOWNLOAD: u16 = 1024; // the folder itself is a re-downloadable cache (set from its path)
 }
 
 /// A folder that owns the files below it: removing any single file breaks the owner.
@@ -162,6 +176,10 @@ pub enum OwnerKind {
     Steam,
     PackageCache,
     App,
+    /// A tool's own folder in the user profile, such as .lmstudio or .vscode.
+    Tool,
+    UnrealProject,
+    UnityProject,
 }
 
 impl OwnerKind {
@@ -177,6 +195,9 @@ impl OwnerKind {
             OwnerKind::Steam => "Steam library",
             OwnerKind::PackageCache => "package cache",
             OwnerKind::App => "app",
+            OwnerKind::Tool => "tool",
+            OwnerKind::UnrealProject => "Unreal project",
+            OwnerKind::UnityProject => "Unity project",
         }
     }
 
@@ -188,7 +209,7 @@ impl OwnerKind {
 
 const NO_OWNER: u32 = u32::MAX;
 
-fn owner_kind(lower: &str, marks: u8, parent_ctx: u16) -> OwnerKind {
+fn owner_kind(lower: &str, marks: u16, parent_ctx: u16) -> OwnerKind {
     if marks & mark::CONDA_META != 0 {
         return if marks & mark::CONDA_BASE != 0 {
             OwnerKind::CondaBase
@@ -199,6 +220,12 @@ fn owner_kind(lower: &str, marks: u8, parent_ctx: u16) -> OwnerKind {
     if marks & mark::PYVENV != 0 {
         return OwnerKind::Venv;
     }
+    if marks & mark::UPROJECT != 0 {
+        return OwnerKind::UnrealProject;
+    }
+    if marks & mark::UNITY == mark::UNITY {
+        return OwnerKind::UnityProject;
+    }
     match lower {
         "site-packages" | "dist-packages" => return OwnerKind::SitePackages,
         "node_modules" => return OwnerKind::NodeModules,
@@ -206,6 +233,11 @@ fn owner_kind(lower: &str, marks: u8, parent_ctx: u16) -> OwnerKind {
         "steamapps" => return OwnerKind::Steam,
         ".nuget" | ".m2" | ".gradle" | ".cargo" | ".rustup" | ".conda" | "pkgs" => return OwnerKind::PackageCache,
         _ => {}
+    }
+    // Tools keep their runtime, extensions and data in a dot folder in the profile
+    // (.lmstudio, .vscode, .docker, ...). ~\.cache is a cache, not a tool.
+    if parent_ctx & ctx::PROFILE != 0 && lower.starts_with('.') && lower != ".cache" {
+        return OwnerKind::Tool;
     }
     // A folder holding both programs and their libraries is an installed (or portable) app,
     // unless it is one of the user's own top-level folders such as Downloads or Desktop.
@@ -223,7 +255,7 @@ pub struct Context {
     pub newest: Vec<i64>,
     /// Ctx bits that apply to this node's children (inherited bits + this folder's own role).
     child_ctx: Vec<u16>,
-    marks: Vec<u8>,
+    marks: Vec<u16>,
     /// For folders: what kind of owner the folder itself is.
     pub owner_kind: Vec<OwnerKind>,
     /// For folders: the nearest owner folder at or above it (what owns its children).
@@ -240,7 +272,7 @@ impl Context {
             .map(|x| if x.flags & flag::HARDLINK != 0 { 0 } else { x.size })
             .collect();
         let mut newest: Vec<i64> = nodes.iter().map(|x| x.mtime).collect();
-        let mut marks = vec![0u8; n];
+        let mut marks = vec![0u16; n];
         for i in (0..n).rev() {
             let p = nodes[i].parent;
             if p == NO_PARENT {
@@ -255,6 +287,10 @@ impl Context {
                     marks[p] |= mark::CONDA_META;
                 } else if name.eq_ignore_ascii_case("condabin") {
                     marks[p] |= mark::CONDA_BASE;
+                } else if name == "Assets" {
+                    marks[p] |= mark::UNITY_ASSETS;
+                } else if name == "ProjectSettings" {
+                    marks[p] |= mark::UNITY_SETTINGS;
                 }
             } else if name == "CACHEDIR.TAG" {
                 marks[p] |= mark::CACHEDIR_TAG;
@@ -266,11 +302,15 @@ impl Context {
                 marks[p] |= mark::HAS_EXE;
             } else if has_ext(name, &["dll"]) {
                 marks[p] |= mark::HAS_DLL;
+            } else if has_ext(name, &["uproject"]) {
+                marks[p] |= mark::UPROJECT;
             }
         }
         let mut child_ctx = vec![0u16; n];
         let mut owner_kind_v = vec![OwnerKind::None; n];
         let mut child_owner = vec![NO_OWNER; n];
+        // Paths relative to a user profile, kept only for the first few levels (e.g. ".cache\\pip").
+        let mut profile_rel: HashMap<u32, String> = HashMap::new();
         for i in 0..n {
             let node = nodes[i];
             if !node.is_dir() {
@@ -281,6 +321,22 @@ impl Context {
                 NO_PARENT => (0, NO_OWNER),
                 p => (child_ctx[p as usize], child_owner[p as usize]),
             };
+            if node.parent != NO_PARENT {
+                let rel = if parent_ctx & ctx::PROFILE != 0 {
+                    Some(lower.clone())
+                } else {
+                    profile_rel
+                        .get(&node.parent)
+                        .filter(|r| r.matches('\\').count() < 3)
+                        .map(|r| format!("{r}\\{lower}"))
+                };
+                if let Some(rel) = rel {
+                    if is_redownload_cache(&rel) {
+                        marks[i] |= mark::REDOWNLOAD;
+                    }
+                    profile_rel.insert(i as u32, rel);
+                }
+            }
             child_ctx[i] = if node.parent == NO_PARENT {
                 root_ctx(store.name(i as u32))
             } else {
@@ -450,10 +506,34 @@ const CACHE_DIR_NAMES: &[&str] = &[
     "glcache",
 ];
 
+/// Profile-relative folders (lowercase, `\\`-separated) that are caches of things a program
+/// downloads again when needed: models, packages, app bundles.
+fn is_redownload_cache(rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('\\').collect();
+    match parts.as_slice() {
+        // ~\.cache follows the XDG cache convention: everything in it may be deleted.
+        [".cache", x] => !matches!(*x, "huggingface" | "torch"),
+        [".cache", "huggingface", "hub", x] => {
+            x.starts_with("models--") || x.starts_with("datasets--") || x.starts_with("spaces--")
+        }
+        [".cache", "huggingface", x] => *x != "hub",
+        [".cache", "torch", "hub", _] => true,
+        [".cache", "torch", x] => *x != "hub",
+        [".expo", x] => matches!(*x, "expo-go" | "android-apk-cache" | "ios-simulator-app-cache"),
+        [".lmstudio", "models", _, _] => true,
+        [".gradle", "caches"] | [".m2", "repository"] | [".nuget", "packages"] | [".cargo", "registry"] => true,
+        [".npm", "_cacache"] | ["appdata", "local", "npm-cache"] => true,
+        _ => false,
+    }
+}
+
 /// Which kind of offered folder this is, if any (ignoring age and size).
-fn folder_kind(parent_ctx: u16, lower: &str, own_marks: u8, parent_marks: u8) -> Option<Cat> {
+fn folder_kind(parent_ctx: u16, lower: &str, own_marks: u16, parent_marks: u16) -> Option<Cat> {
     if parent_ctx & (ctx::PROTECTED | ctx::COVERED) != 0 {
         return None;
+    }
+    if own_marks & mark::REDOWNLOAD != 0 {
+        return Some(Cat::Redownload);
     }
     if parent_ctx & ctx::TEMP_DIR != 0 {
         return Some(Cat::TempCache);
@@ -475,14 +555,19 @@ fn folder_kind(parent_ctx: u16, lower: &str, own_marks: u8, parent_marks: u8) ->
         | ".nuxt" | ".parcel-cache" | ".turbo" | ".svelte-kit" => true,
         "target" => own_marks & mark::CACHEDIR_TAG != 0,
         ".venv" | "venv" | "env" => own_marks & mark::PYVENV != 0,
-        "bin" | "obj" => parent_marks & mark::DOTNET_PROJECT != 0,
+        "bin" => parent_marks & mark::DOTNET_PROJECT != 0,
+        "obj" => parent_marks & mark::DOTNET_PROJECT != 0 || parent_marks & mark::UNITY == mark::UNITY,
+        // Unreal Engine rebuilds these; Saved (settings, autosaves) and Binaries are left alone.
+        "intermediate" | "deriveddatacache" => parent_marks & mark::UPROJECT != 0,
+        // Unity regenerates these from Assets.
+        "library" | "temp" | "logs" => parent_marks & mark::UNITY == mark::UNITY,
         _ => false,
     };
     dev.then_some(Cat::DevArtifact)
 }
 
 /// Folders whose insides are never listed one by one (the folder itself may be offered).
-fn is_covering_folder(parent_ctx: u16, lower: &str, own_marks: u8, parent_marks: u8) -> bool {
+fn is_covering_folder(parent_ctx: u16, lower: &str, own_marks: u16, parent_marks: u16) -> bool {
     folder_kind(parent_ctx, lower, own_marks, parent_marks).is_some()
 }
 
@@ -590,10 +675,23 @@ pub fn classify(store: &Store, cx: &Context, s: &Settings, dups: &HashMap<u32, u
                 }
                 Some(Cat::DevArtifact) => {
                     // Not inside an app or environment, which may need its node_modules etc.
-                    if older(cx.newest[i], s.dev_days) && cx.total[i] >= MB && cx.owner_of(store, i).is_none() {
+                    let owner_ok = match cx.owner_of(store, i) {
+                        None => true,
+                        // Build output directly inside a game project is the project's to rebuild.
+                        Some(o) => {
+                            o == n.parent
+                                && matches!(
+                                    cx.owner_kind[o as usize],
+                                    OwnerKind::UnrealProject | OwnerKind::UnityProject
+                                )
+                        }
+                    };
+                    if older(cx.newest[i], s.dev_days) && cx.total[i] >= MB && owner_ok {
                         cats |= Cat::DevArtifact.bit();
                     }
                 }
+                Some(Cat::Redownload) if cx.total[i] >= MB => cats |= Cat::Redownload.bit(),
+                Some(Cat::Redownload) => {}
                 Some(k) if cx.total[i] > 0 => cats |= k.bit(),
                 _ => {}
             }
@@ -1028,5 +1126,73 @@ mod tests {
             .map(|c| (c.name(), c.size))
             .collect();
         assert_eq!(big, vec![("Data", 1100 * MB)]);
+    }
+
+    #[test]
+    fn caches_tools_and_game_projects() {
+        let gb = 1024 * MB;
+        let hf = "Users\\hrach\\.cache\\huggingface\\hub\\models--openai--clip-vit-large-patch14";
+        let lms_dll = "Users\\hrach\\.lmstudio\\extensions\\backends\\vendor\\win-llama-cuda12-vendor-v2\\cublasLt64_12.dll";
+        let ue = "Users\\hrach\\Documents\\Unreal Projects\\TheThreshold";
+        let st = build(&[
+            (&format!("{hf}\\snapshots\\32bd\\model.safetensors"), 1600 * MB, 480, 0),
+            (&format!("{hf}\\blobs\\a2bf730a"), 1600 * MB, 480, 0),
+            ("Users\\hrach\\.cache\\pip\\http\\blob", 50 * MB, 100, 0),
+            (lms_dll, 643 * MB, 660, 0),
+            ("Users\\hrach\\Downloads\\cublasLt64_12.dll", 643 * MB, 660, 0),
+            ("Users\\hrach\\.lmstudio\\models\\lmstudio-community\\gemma-4-12b\\model.gguf", 7 * gb, 30, 0),
+            ("Users\\hrach\\.expo\\expo-go\\2e9250921a", 197 * MB, 190, 0),
+            ("Users\\hrach\\.expo\\state.json", 1000, 1, 0),
+            (&format!("{ue}\\TheThreshold.uproject"), 5000, 40, 0),
+            (&format!("{ue}\\Content\\Gothic_Cathedral\\Maps\\Gothic_Cathedral.umap"), 233 * MB, 40, 0),
+            (&format!("{ue}\\Intermediate\\Build\\x.obj"), 2 * gb, 60, 0),
+            (&format!("{ue}\\DerivedDataCache\\ddc.bin"), 3 * gb, 60, 0),
+            (&format!("{ue}\\Saved\\Autosaves\\a.umap"), 100 * MB, 60, 0),
+            ("Users\\hrach\\Downloads\\Gothic_Cathedral\\Maps\\Gothic_Cathedral.umap", 233 * MB, 40, 0),
+            ("Users\\hrach\\Projects\\Game\\Assets\\huge.psd", 900 * MB, 900, 0),
+            ("Users\\hrach\\Projects\\Game\\ProjectSettings\\x.asset", 1000, 900, 0),
+            ("Users\\hrach\\Projects\\Game\\Library\\cache.bin", 5 * gb, 60, 0),
+        ]);
+        let cx = Context::compute(&st);
+        let find = |p: &str| (0..st.len() as u32).find(|&i| st.path(i).replace('/', "\\") == format!("C:\\{p}")).unwrap();
+        let ue_map = format!("{ue}\\Content\\Gothic_Cathedral\\Maps\\Gothic_Cathedral.umap");
+        let dups: HashMap<u32, u32> = [
+            (find(lms_dll), 1),
+            (find("Users\\hrach\\Downloads\\cublasLt64_12.dll"), 1),
+            (find(&ue_map), 2),
+            (find("Users\\hrach\\Downloads\\Gothic_Cathedral\\Maps\\Gothic_Cathedral.umap"), 2),
+        ]
+        .into_iter()
+        .collect();
+        let cands = classify(&st, &cx, &Settings::default(), &dups, NOW);
+        let get = |p: &str| cands.iter().find(|c| c.path.replace('/', "\\") == format!("C:\\{p}"));
+
+        // 1. Whole Hugging Face model folder, not its two inner copies.
+        let model = get(hf).unwrap();
+        assert!(model.has(Cat::Redownload) && model.bulk);
+        assert_eq!(model.size, 3200 * MB);
+        assert!(get(&format!("{hf}\\blobs\\a2bf730a")).is_none());
+        assert!(get("Users\\hrach\\.cache\\pip").is_some_and(|c| c.has(Cat::Redownload)));
+        assert!(get("Users\\hrach\\.lmstudio\\models\\lmstudio-community\\gemma-4-12b").is_some_and(|c| c.has(Cat::Redownload)));
+        assert!(get("Users\\hrach\\.expo\\expo-go").is_some_and(|c| c.has(Cat::Redownload)));
+
+        // 2. LM Studio's own runtime is locked; the loose copy in Downloads is offered.
+        let lms = get(lms_dll).unwrap();
+        assert!(lms.locked && lms.has(Cat::InUseDuplicate));
+        assert_eq!(lms.note.as_deref(), Some("tool '.lmstudio'"));
+        assert!(get("Users\\hrach\\Downloads\\cublasLt64_12.dll").is_some_and(|c| c.has(Cat::Duplicate) && !c.locked));
+
+        // 3. Unreal project: its map is locked, the Downloads copy is offered, rebuildable folders are offered.
+        let map = get(&ue_map).unwrap();
+        assert!(map.locked);
+        assert_eq!(map.note.as_deref(), Some("Unreal project 'TheThreshold'"));
+        assert!(get("Users\\hrach\\Downloads\\Gothic_Cathedral\\Maps\\Gothic_Cathedral.umap").is_some_and(|c| c.has(Cat::Duplicate)));
+        assert!(get(&format!("{ue}\\Intermediate")).is_some_and(|c| c.has(Cat::DevArtifact)));
+        assert!(get(&format!("{ue}\\DerivedDataCache")).is_some_and(|c| c.has(Cat::DevArtifact)));
+        assert!(get(&format!("{ue}\\Saved")).is_none());
+
+        // Unity project: Library is rebuildable; assets are the project's own, not "large files".
+        assert!(get("Users\\hrach\\Projects\\Game\\Library").is_some_and(|c| c.has(Cat::DevArtifact)));
+        assert!(get("Users\\hrach\\Projects\\Game\\Assets\\huge.psd").is_none());
     }
 }

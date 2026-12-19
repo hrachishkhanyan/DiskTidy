@@ -585,6 +585,7 @@ impl App {
                     c.dup_group,
                     self.dup_copies.get(&c.dup_group).copied().unwrap_or(0)
                 ),
+                Cat::Redownload => format!("Re-downloadable cache (last changed {})", fmt::age(c.mtime, self.now)),
                 Cat::BigFolder => match (&c.note, c.locked) {
                     (Some(owner), true) => format!("Big folder, part of {owner}"),
                     _ => "Big folder, not explained by other rules".to_string(),
