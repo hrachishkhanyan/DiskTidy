@@ -18,12 +18,14 @@ pub enum Cat {
     DevArtifact,
     LogDump,
     Environment,
+    /// Large folders that no other rule explains. Shown for review, never ticked in bulk.
+    BigFolder,
     /// Duplicate copies that belong to an environment, package folder or app. Shown, never tickable.
     InUseDuplicate,
 }
 
 impl Cat {
-    pub const ALL: [Cat; 9] = [
+    pub const ALL: [Cat; 10] = [
         Cat::Large,
         Cat::Old,
         Cat::Duplicate,
@@ -32,6 +34,7 @@ impl Cat {
         Cat::DevArtifact,
         Cat::Environment,
         Cat::LogDump,
+        Cat::BigFolder,
         Cat::InUseDuplicate,
     ];
 
@@ -50,6 +53,7 @@ impl Cat {
             Cat::LogDump => "Logs & crash dumps",
             Cat::Environment => "Environments",
             Cat::InUseDuplicate => "Duplicates in use",
+            Cat::BigFolder => "Unexplained big folders",
         }
     }
 
@@ -68,6 +72,11 @@ impl Cat {
             Cat::Environment => {
                 "Conda environments and Python virtual environments, as whole folders. If you no longer use one, \
                  removing the whole folder frees its space safely (for conda, `conda env remove -n NAME` does the same)."
+            }
+            Cat::BigFolder => {
+                "Folders holding a lot of space that no other rule explains. Each byte is counted once, in the \
+                 deepest folder that holds most of it. Check what a folder is before removing it: the AI advisor \
+                 can help. Not part of Everything."
             }
             Cat::InUseDuplicate => {
                 "Identical copies that belong to a conda env, venv, package folder or installed app. Each owner needs \
@@ -88,6 +97,8 @@ pub struct Settings {
     pub dev_days: u64,
     pub temp_days: u64,
     pub log_days: u64,
+    /// Report folders holding at least this much unexplained space.
+    pub big_folder_gb: u64,
     /// Also offer large/old/duplicate files inside AppData (app settings and data).
     pub include_app_data: bool,
 }
@@ -104,6 +115,7 @@ impl Default for Settings {
             dev_days: 30,
             temp_days: 2,
             log_days: 30,
+            big_folder_gb: 1,
             include_app_data: false,
         }
     }
@@ -513,6 +525,8 @@ pub struct Candidate {
     pub checked: bool,
     /// Only shown for information (e.g. a duplicate an environment needs): cannot be ticked.
     pub locked: bool,
+    /// Included in "Everything" and in "Tick all shown".
+    pub bulk: bool,
     /// Who owns it (in-use duplicates) or what it is (environments).
     pub note: Option<String>,
 }
@@ -622,8 +636,11 @@ pub fn classify(store: &Store, cx: &Context, s: &Settings, dups: &HashMap<u32, u
         }
     }
 
+    let big = big_folders(store, cx, &out, s.big_folder_gb * 1024 * MB);
+
     use rayon::prelude::*;
-    out.into_par_iter()
+    let mut cands: Vec<Candidate> = out
+        .into_par_iter()
         .map(|(i, cats, dup_group)| {
             let path = store.path(i);
             let name_at = path.len() - store.name(i).len();
@@ -639,6 +656,7 @@ pub fn classify(store: &Store, cx: &Context, s: &Settings, dups: &HashMap<u32, u
                 name_at,
                 checked: false,
                 locked: cats & !Cat::InUseDuplicate.bit() == 0,
+                bulk: cats & !Cat::InUseDuplicate.bit() != 0,
                 note: if cats & Cat::InUseDuplicate.bit() != 0 {
                     cx.owner_label(store, i as usize)
                 } else if cats & Cat::Environment.bit() != 0 {
@@ -648,7 +666,67 @@ pub fn classify(store: &Store, cx: &Context, s: &Settings, dups: &HashMap<u32, u
                 },
             }
         })
-        .collect()
+        .collect();
+    cands.extend(big.into_iter().map(|(i, unexplained)| {
+        let path = store.path(i);
+        let name_at = path.len() - store.name(i).len();
+        let owned = cx.owner_of(store, i as usize).is_some();
+        Candidate {
+            node: i,
+            is_dir: true,
+            size: unexplained,
+            mtime: cx.newest[i as usize],
+            cats: Cat::BigFolder.bit(),
+            dup_group: 0,
+            path,
+            name_at,
+            checked: false,
+            locked: owned,
+            bulk: false,
+            note: cx.owner_label(store, i as usize).filter(|_| owned),
+        }
+    }));
+    cands
+}
+
+/// Folders holding at least `min` bytes that no candidate accounts for. Works bottom-up and
+/// hands every unexplained byte to at most one folder: the deepest one where it adds up to `min`.
+fn big_folders(store: &Store, cx: &Context, cands: &[(u32, u16, u32)], min: u64) -> Vec<(u32, u64)> {
+    let n = store.len();
+    let mut explained = vec![0u64; n];
+    let mut is_cand = vec![false; n];
+    for &(i, _, _) in cands {
+        explained[i as usize] += cx.total[i as usize];
+        is_cand[i as usize] = true;
+    }
+    let mut claimed = vec![0u64; n];
+    let mut out = Vec::new();
+    for i in (0..n).rev() {
+        let node = store.nodes[i];
+        let p = node.parent;
+        if p == NO_PARENT {
+            continue;
+        }
+        if node.is_dir() {
+            let unexplained = cx.total[i].saturating_sub(explained[i]);
+            let residual = unexplained.saturating_sub(claimed[i]);
+            // Skip top-level folders of a whole drive (C:\Users and the like); a scanned folder's
+            // own subfolders are fine.
+            let top_of_drive =
+                store.nodes[p as usize].parent == NO_PARENT && cx.child_ctx[p as usize] & ctx::DRIVE_ROOT != 0;
+            let eligible = !top_of_drive
+                && !is_cand[i]
+                && node.flags & (flag::REPARSE | flag::SYSTEM) == 0
+                && cx.ctx_of(store, i) & (ctx::PROTECTED | ctx::COVERED) == 0;
+            if eligible && residual >= min {
+                out.push((i as u32, residual));
+                claimed[i] += residual;
+            }
+            claimed[p as usize] += claimed[i];
+        }
+        explained[p as usize] += explained[i];
+    }
+    out
 }
 
 #[cfg(test)]
@@ -886,5 +964,69 @@ mod tests {
         let venv = get("Users\\bob\\proj\\py\\.venv").unwrap();
         assert!(venv.has(Cat::Environment) && venv.has(Cat::DevArtifact));
         assert_eq!(venv.note.as_deref(), Some("Python venv"));
+    }
+
+    #[test]
+    fn big_folders_count_each_byte_once() {
+        let gb = 1024 * MB;
+        let st = build(&[
+            ("Users\\bob\\AppData\\Local\\Docker\\wsl\\disk.vhdx", 30 * gb, 5, 0),
+            ("Users\\bob\\AppData\\Local\\Docker\\log.txt", 10 * MB, 5, 0),
+            ("Users\\bob\\Data\\a\\f1", 400 * MB, 5, 0),
+            ("Users\\bob\\Data\\b\\f2", 400 * MB, 5, 0),
+            ("Users\\bob\\Data\\c\\f3", 400 * MB, 5, 0),
+            ("Users\\bob\\Videos\\movie.mkv", 2 * gb, 5, 0),
+            ("Windows\\WinSxS\\huge", 20 * gb, 5, 0),
+        ]);
+        let cx = Context::compute(&st);
+        let cands = classify(&st, &cx, &Settings::default(), &HashMap::new(), NOW);
+        let mut big: Vec<(String, u64)> = cands
+            .iter()
+            .filter(|c| c.has(Cat::BigFolder))
+            .map(|c| (c.path.replace('/', "\\"), c.size))
+            .collect();
+        big.sort();
+        assert_eq!(
+            big,
+            vec![
+                ("C:\\Users\\bob\\AppData\\Local\\Docker\\wsl".to_string(), 30 * gb),
+                ("C:\\Users\\bob\\Data".to_string(), 1200 * MB),
+            ]
+        );
+        assert!(
+            cands
+                .iter()
+                .filter(|c| c.has(Cat::BigFolder))
+                .all(|c| !c.bulk && !c.locked)
+        );
+    }
+
+    #[test]
+    fn big_folders_in_a_folder_scan() {
+        let mut st = Store::default();
+        let root = st.push(NO_PARENT, "D:\\Work", 0, NOW, flag::DIR);
+        let data = st.push(root, "Data", 0, NOW, flag::DIR);
+        st.push(data, "a.bin", 700 * MB, NOW, 0);
+        st.push(data, "b.bin", 400 * MB, NOW, 0);
+        let cx = Context::compute(&st);
+        let cands = classify(&st, &cx, &Settings::default(), &HashMap::new(), NOW);
+        let big: Vec<(&str, u64)> = cands
+            .iter()
+            .filter(|c| c.has(Cat::BigFolder))
+            .map(|c| (c.name(), c.size))
+            .collect();
+        // a.bin is Large (explained); 400 MB left is under 1 GB.
+        assert!(big.is_empty());
+        let s = Settings {
+            large_mb: 10_000,
+            ..Settings::default()
+        };
+        let cands = classify(&st, &cx, &s, &HashMap::new(), NOW);
+        let big: Vec<(&str, u64)> = cands
+            .iter()
+            .filter(|c| c.has(Cat::BigFolder))
+            .map(|c| (c.name(), c.size))
+            .collect();
+        assert_eq!(big, vec![("Data", 1100 * MB)]);
     }
 }

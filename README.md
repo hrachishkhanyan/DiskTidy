@@ -15,9 +15,35 @@ probably safe to remove, and removes only what you tick after you review the lis
 | Dev build folders | `node_modules`, Rust `target`, Python `venv`/`__pycache__`, .NET `bin`/`obj`, `.next`, ... | Project untouched for 30 days |
 | Environments | Conda environments and Python venvs, offered as whole folders | Any size from 1 MB |
 | Logs & crash dumps | `.dmp` crash dumps, `CrashDumps` folders, large old `.log` files | Logs older than 30 days and 1 MB or more |
+| Unexplained big folders | Folders holding a lot of space that no other rule explains (review only, never bulk-ticked) | 1 GB or more |
 | Duplicates in use | Copies that an environment, package folder or app needs (information only, cannot be ticked) | 1 MB or more |
 
 All rules can be changed in the left panel; the list updates instantly without rescanning.
+
+## Unexplained big folders
+
+The rules only list what they recognize. **Unexplained big folders** answers "where did the rest
+go?": it subtracts everything the other categories already list, then walks up from the deepest
+folders and reports a folder once its remaining space reaches the limit. Each byte is counted in
+at most one listed folder, so the sizes add up. These folders are not part of "Everything" and
+"Tick all shown" skips them: look at what each one is first (the AI advisor can help).
+
+## AI advisor (optional, LM Studio)
+
+If [LM Studio](https://lmstudio.ai) is running its local server with a model loaded, DiskTidy finds
+it at `http://localhost:1234/v1` (the address can be changed in the left panel) and adds:
+
+- an **AI opinion** column: *Safe*, *Caution* or *Keep*, with a one-line reason;
+- **Ask AI about N shown items**: sends the items in the current list (up to 200, in batches of 15);
+- **Ask AI about this** in the right-click menu: a longer explanation of one item.
+
+The model only gives opinions. It never ticks or removes anything, and items the rules lock stay
+locked whatever it says. It sees the path, size, date and why the item was listed, as JSON data;
+it is told to ignore instructions inside names, and its answer must match a fixed JSON schema.
+Paths go only to the address you set, so keep that on your own computer.
+
+A 7 to 14B instruct model is enough. For example, Gemma 4 12B at 4-bit (Q4_K_M or QAT Q4_0) fits
+in 12 GB of VRAM; a context length of about 8K tokens is plenty.
 
 ## Needed vs. unneeded files
 
@@ -100,5 +126,6 @@ NTFS_TEST_IMAGE=/path/to/ntfs.img cargo test --release scan_image -- --nocapture
 - `src/scan/walk.rs`: parallel folder walk (fallback)
 - `src/analyze.rs`: the rules that decide what is offered and why
 - `src/dupes.rs`: duplicate finder
+- `src/ai.rs`: LM Studio client (OpenAI-compatible API) for the AI advisor
 - `src/delete.rs`: Recycle Bin and permanent removal, with a last-moment safety check
 - `src/app.rs`: the window

@@ -1,11 +1,12 @@
 //! The window: pick drives, scan, review the findings, remove what is ticked.
 
+use crate::ai::{self, Opinion, Verdict};
 use crate::analyze::{self, Candidate, Cat, Context, Settings};
 use crate::model::{NO_PARENT, Store};
 use crate::platform::{self, Drive};
 use crate::scan::{self, Method, Progress, RootReport};
 use crate::{delete, dupes, fmt};
-use crossbeam_channel::{Receiver, bounded};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use std::collections::{HashMap, HashSet};
@@ -27,6 +28,22 @@ enum JobOut {
     Scanned(Box<Data>),
     Dupes(HashMap<u32, u32>),
     Deleted(Vec<(usize, Result<(), String>)>, bool),
+    /// Opinions for some items, by path. More may follow.
+    AiBatch(Vec<(String, Opinion)>),
+    /// Review finished: how many items got an opinion, and the last error if any.
+    AiDone(usize, Option<String>),
+}
+
+impl JobOut {
+    fn is_final(&self) -> bool {
+        !matches!(self, JobOut::AiBatch(_))
+    }
+}
+
+enum AiState {
+    Checking,
+    Ready,
+    Unavailable(String),
 }
 
 struct Job {
@@ -43,6 +60,7 @@ enum SortCol {
     Modified,
     Why,
     Folder,
+    Ai,
 }
 
 #[derive(Default)]
@@ -80,10 +98,120 @@ pub struct App {
     failures: Vec<(String, String)>,
     show_failures: bool,
     now: i64,
+    ai_url: String,
+    ai_models: Vec<String>,
+    ai_model: String,
+    ai_state: AiState,
+    ai_check: Option<Receiver<Result<Vec<String>, String>>>,
+    /// Model opinions by path.
+    opinions: HashMap<String, Opinion>,
+    /// Path whose "Ask AI" window is open.
+    explain: Option<String>,
+    ai_error: Option<String>,
 }
 
 impl App {
     pub fn new() -> Self {
+        let mut app = Self::build();
+        app.check_ai();
+        app
+    }
+
+    /// Looks for LM Studio in the background.
+    fn check_ai(&mut self) {
+        let (tx, rx) = unbounded();
+        let url = self.ai_url.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(ai::Client::new(&url, Duration::from_secs(3)).models());
+        });
+        self.ai_check = Some(rx);
+        self.ai_state = AiState::Checking;
+    }
+
+    fn poll_ai_check(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.ai_check else { return };
+        match rx.try_recv() {
+            Ok(Ok(models)) if !models.is_empty() => {
+                if !models.contains(&self.ai_model) {
+                    self.ai_model = models[0].clone();
+                }
+                self.ai_models = models;
+                self.ai_state = AiState::Ready;
+                self.ai_check = None;
+            }
+            Ok(Ok(_)) => {
+                self.ai_state = AiState::Unavailable("LM Studio is running but no model is loaded".into());
+                self.ai_check = None;
+            }
+            Ok(Err(e)) => {
+                self.ai_state = AiState::Unavailable(e);
+                self.ai_check = None;
+            }
+            Err(_) => ctx.request_repaint_after(Duration::from_millis(200)),
+        }
+    }
+
+    fn ai_ready(&self) -> bool {
+        matches!(self.ai_state, AiState::Ready)
+    }
+
+    /// Asks the model about the given candidates (by index), in batches.
+    fn start_ai(&mut self, ctx: &egui::Context, idxs: Vec<usize>, detailed: bool) {
+        let items: Vec<(String, ai::Item)> = idxs
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| {
+                let c = &self.cands[i];
+                let mut because = self.why(c);
+                if c.locked {
+                    because.push_str(" (locked: an environment or app needs it)");
+                }
+                let item = ai::Item {
+                    id: k,
+                    path: c.path.clone(),
+                    kind: if c.is_dir { "folder" } else { "file" },
+                    size: fmt::size(c.size),
+                    modified: fmt::date(c.mtime),
+                    flagged_because: because,
+                };
+                (c.path.clone(), item)
+            })
+            .collect();
+        let (url, model) = (self.ai_url.clone(), self.ai_model.clone());
+        self.ai_error = None;
+        self.spawn_job(ctx, move |p, c, tx| {
+            p.set_phase(format!("Asking {model}"));
+            p.total.store(items.len() as u64, Ordering::Relaxed);
+            let client = ai::Client::new(&url, Duration::from_secs(300));
+            let (mut answered, mut failures, mut last_err) = (0usize, 0usize, None);
+            let size = if detailed { 1 } else { ai::BATCH };
+            for chunk in items.chunks(size) {
+                if c.load(Ordering::Relaxed) {
+                    break;
+                }
+                let batch: Vec<ai::Item> = chunk.iter().map(|(_, it)| it.clone()).collect();
+                match client.review(&model, &batch, detailed) {
+                    Ok(ops) => {
+                        failures = 0;
+                        answered += ops.len();
+                        let by_path = ops.into_iter().map(|(id, o)| (items[id].0.clone(), o)).collect();
+                        let _ = tx.send(JobOut::AiBatch(by_path));
+                    }
+                    Err(e) => {
+                        failures += 1;
+                        last_err = Some(e);
+                        if failures >= 2 {
+                            break; // the server is gone or the model keeps failing
+                        }
+                    }
+                }
+                p.done.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            }
+            JobOut::AiDone(answered, last_err)
+        });
+    }
+
+    fn build() -> Self {
         let drives: Vec<(Drive, bool)> = platform::drives()
             .into_iter()
             .map(|d| {
@@ -122,6 +250,14 @@ impl App {
             failures: Vec::new(),
             show_failures: false,
             now: fmt::now(),
+            ai_url: ai::DEFAULT_URL.to_string(),
+            ai_models: Vec::new(),
+            ai_model: String::new(),
+            ai_state: AiState::Checking,
+            ai_check: None,
+            opinions: HashMap::new(),
+            explain: None,
+            ai_error: None,
         }
     }
 
@@ -129,13 +265,17 @@ impl App {
         self.job.is_some()
     }
 
-    fn spawn_job(&mut self, ctx: &egui::Context, work: impl FnOnce(&Progress, &AtomicBool) -> JobOut + Send + 'static) {
+    fn spawn_job(
+        &mut self,
+        ctx: &egui::Context,
+        work: impl FnOnce(&Progress, &AtomicBool, &Sender<JobOut>) -> JobOut + Send + 'static,
+    ) {
         let progress = Arc::new(Progress::default());
         let cancel = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = bounded(1);
+        let (tx, rx) = unbounded();
         let (p, c, ctx2) = (progress.clone(), cancel.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let out = work(&p, &c);
+            let out = work(&p, &c, &tx);
             let _ = tx.send(out);
             ctx2.request_repaint();
         });
@@ -164,7 +304,7 @@ impl App {
         self.removed.clear();
         self.failures.clear();
         self.status.clear();
-        self.spawn_job(ctx, move |p, c| {
+        self.spawn_job(ctx, move |p, c, _| {
             let r = scan::scan(&roots, p, c);
             p.set_phase("Analyzing");
             let cx = Context::compute(&r.store);
@@ -182,7 +322,7 @@ impl App {
         let Some(data) = self.data.clone() else { return };
         let s = self.settings.clone();
         self.dups_key = Some((s.dup_min_mb, s.include_app_data));
-        self.spawn_job(ctx, move |p, c| {
+        self.spawn_job(ctx, move |p, c, _| {
             let eligible = analyze::dup_eligible(&data.store, &data.cx, &s);
             JobOut::Dupes(dupes::find(&data.store, &eligible, p, c))
         });
@@ -201,20 +341,52 @@ impl App {
             })
             .collect();
         let permanent = self.permanent;
-        self.spawn_job(ctx, move |p, c| {
+        self.spawn_job(ctx, move |p, c, _| {
             JobOut::Deleted(delete::run(&items, permanent, p, c), permanent)
         });
     }
 
     fn poll_job(&mut self, ctx: &egui::Context) {
-        let Some(job) = &self.job else { return };
-        let Ok(out) = job.rx.try_recv() else {
-            ctx.request_repaint_after(Duration::from_millis(100));
-            return;
-        };
-        let elapsed = job.started.elapsed();
-        self.job = None;
+        loop {
+            let Some(job) = &self.job else { return };
+            let Ok(out) = job.rx.try_recv() else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            };
+            let elapsed = job.started.elapsed();
+            if out.is_final() {
+                self.job = None;
+            }
+            self.handle_job_out(ctx, out, elapsed);
+        }
+    }
+
+    fn handle_job_out(&mut self, ctx: &egui::Context, out: JobOut, elapsed: Duration) {
         match out {
+            JobOut::AiBatch(ops) => {
+                self.opinions.extend(ops);
+                if self.sort.0 == SortCol::Ai {
+                    self.view_dirty = true;
+                }
+            }
+            JobOut::AiDone(n, err) => {
+                self.status = match (n, &err) {
+                    (0, Some(e)) => format!("Could not get an answer from the model: {e}"),
+                    (_, Some(e)) => format!(
+                        "Got AI opinions for {} items. Some requests failed: {e}",
+                        fmt::count(n as u64)
+                    ),
+                    _ => format!("Got AI opinions for {} items.", fmt::count(n as u64)),
+                };
+                if let Some(e) = err {
+                    if n == 0 {
+                        // Most likely LM Studio was closed: show it as disconnected so the user can reconnect.
+                        self.ai_state = AiState::Unavailable(e.clone());
+                    }
+                    self.ai_error = Some(e);
+                }
+                self.view_dirty = true;
+            }
             JobOut::Scanned(data) => {
                 let items: usize = data.reports.iter().map(|r| r.items).sum();
                 self.status = format!(
@@ -319,7 +491,7 @@ impl App {
             if c.has(Cat::InUseDuplicate) {
                 *in_use.entry(c.dup_group).or_default() += 1;
             }
-            if !c.locked {
+            if c.bulk {
                 let all = stats.entry(None).or_default();
                 all.count += 1;
                 all.size += c.size;
@@ -358,7 +530,7 @@ impl App {
         let mut view: Vec<usize> = (0..self.cands.len())
             .filter(|&i| {
                 let c = &self.cands[i];
-                filter.map_or(!c.locked, |f| c.has(f)) && (needle.is_empty() || c.path.to_lowercase().contains(&needle))
+                filter.map_or(c.bulk, |f| c.has(f)) && (needle.is_empty() || c.path.to_lowercase().contains(&needle))
             })
             .collect();
         let (col, desc) = self.sort;
@@ -371,6 +543,10 @@ impl App {
                 SortCol::Modified => x.mtime.cmp(&y.mtime),
                 SortCol::Why => x.cats.cmp(&y.cats).then(x.dup_group.cmp(&y.dup_group)),
                 SortCol::Folder => x.path.to_lowercase().cmp(&y.path.to_lowercase()),
+                SortCol::Ai => {
+                    let r = |c: &Candidate| self.opinions.get(&c.path).map_or(3, |o| o.verdict.rank());
+                    r(x).cmp(&r(y))
+                }
             };
             if desc { o.reverse() } else { o }
         });
@@ -409,6 +585,10 @@ impl App {
                     c.dup_group,
                     self.dup_copies.get(&c.dup_group).copied().unwrap_or(0)
                 ),
+                Cat::BigFolder => match (&c.note, c.locked) {
+                    (Some(owner), true) => format!("Big folder, part of {owner}"),
+                    _ => "Big folder, not explained by other rules".to_string(),
+                },
                 Cat::Environment => format!(
                     "{} (last changed {})",
                     c.note.as_deref().unwrap_or("Environment"),
@@ -469,6 +649,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_job(&ctx);
+        self.poll_ai_check(&ctx);
 
         // Re-apply settings shortly after the user stops changing them.
         if self.settings != self.applied && !self.busy() {
@@ -490,6 +671,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
         self.confirm_dialog(&ctx);
         self.failures_window(&ctx);
+        self.explain_window(&ctx);
     }
 }
 
@@ -617,6 +799,9 @@ impl App {
                     ui.label("Temp items older than");
                     ui.add(egui::DragValue::new(&mut s.temp_days).range(0..=3650).suffix(" days"));
                     ui.end_row();
+                    ui.label("Big folders: at least").on_hover_text(Cat::BigFolder.help());
+                    ui.add(egui::DragValue::new(&mut s.big_folder_gb).range(1..=100_000).suffix(" GB"));
+                    ui.end_row();
                     ui.label("Logs older than");
                     ui.add(egui::DragValue::new(&mut s.log_days).range(0..=36500).suffix(" days"));
                     ui.end_row();
@@ -636,6 +821,10 @@ impl App {
                 if ui.small_button("Reset to defaults").clicked() {
                     self.settings = Settings::default();
                 }
+
+                ui.add_space(10.0);
+                ui.separator();
+                self.ai_section(ui);
 
                 if let Some(data) = &self.data {
                     ui.add_space(10.0);
@@ -690,7 +879,7 @@ impl App {
                 if ui.add_enabled(!busy, egui::Button::new("Tick all shown")).clicked() {
                     for &i in &self.view {
                         let c = &mut self.cands[i];
-                        c.checked = !c.locked;
+                        c.checked = c.bulk;
                     }
                 }
                 if ui.add_enabled(!busy, egui::Button::new("Untick all shown")).clicked() {
@@ -704,6 +893,22 @@ impl App {
                     .clicked()
                 {
                     self.tick_extra_copies();
+                }
+                if self.ai_ready() {
+                    ui.separator();
+                    let pending: Vec<usize> =
+                        self.view.iter().copied().filter(|&i| !self.opinions.contains_key(&self.cands[i].path)).take(200).collect();
+                    let label = format!("Ask AI about {} shown items", pending.len());
+                    if ui
+                        .add_enabled(!busy && !pending.is_empty(), egui::Button::new(label))
+                        .on_hover_text(
+                            "Sends the shown items without an opinion yet (up to 200, from the top of the list) to the \
+                             local model. It only gives opinions: nothing is ticked or removed.",
+                        )
+                        .clicked()
+                    {
+                        self.start_ai(ctx, pending, false);
+                    }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -764,26 +969,35 @@ impl App {
         let mut sort_clicked = None;
         let mut reveal = None;
         let mut copy = None;
+        let mut ask = None;
         let row_h = 22.0;
-        TableBuilder::new(ui)
+        let show_ai = self.ai_ready() || !self.opinions.is_empty();
+        let ai_ready = self.ai_ready() && !self.busy();
+        let mut headers = vec![
+            (SortCol::Name, "Name"),
+            (SortCol::Size, "Size"),
+            (SortCol::Modified, "Modified"),
+            (SortCol::Why, "Why"),
+        ];
+        let mut table = TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
             .auto_shrink(false)
             .column(Column::exact(26.0))
-            .column(Column::initial(260.0).at_least(80.0).clip(true))
+            .column(Column::initial(220.0).at_least(80.0).clip(true))
             .column(Column::initial(80.0).at_least(60.0))
             .column(Column::initial(90.0).at_least(70.0))
-            .column(Column::initial(220.0).at_least(80.0).clip(true))
+            .column(Column::initial(190.0).at_least(80.0).clip(true));
+        if show_ai {
+            table = table.column(Column::initial(210.0).at_least(80.0).clip(true));
+            headers.push((SortCol::Ai, "AI opinion"));
+        }
+        headers.push((SortCol::Folder, "Location"));
+        table
             .column(Column::remainder().at_least(100.0).clip(true))
             .header(24.0, |mut h| {
                 h.col(|_| {});
-                for (col, label) in [
-                    (SortCol::Name, "Name"),
-                    (SortCol::Size, "Size"),
-                    (SortCol::Modified, "Modified"),
-                    (SortCol::Why, "Why"),
-                    (SortCol::Folder, "Location"),
-                ] {
+                for (col, label) in headers {
                     h.col(|ui| {
                         let arrow = if self.sort.0 == col {
                             if self.sort.1 { "↓" } else { "↑" }
@@ -846,6 +1060,13 @@ impl App {
                                 copy = Some(c.path.clone());
                                 ui.close();
                             }
+                            if ui
+                                .add_enabled(ai_ready, egui::Button::new("Ask AI about this"))
+                                .clicked()
+                            {
+                                ask = Some(i);
+                                ui.close();
+                            }
                         });
                         r.on_hover_text(&c.path);
                     });
@@ -861,6 +1082,28 @@ impl App {
                         ui.add(egui::Label::new(why.as_str()).truncate())
                             .on_hover_text(why.as_str());
                     });
+                    if show_ai {
+                        row.col(|ui| match self.opinions.get(&c.path) {
+                            Some(o) => {
+                                let mut job = egui::text::LayoutJob::default();
+                                let style = ui.style().clone();
+                                RichText::new(format!("{} ", o.verdict.label()))
+                                    .strong()
+                                    .color(verdict_color(o.verdict))
+                                    .append_to(&mut job, &style, egui::FontSelection::Default, egui::Align::Center);
+                                RichText::new(&o.reason).append_to(
+                                    &mut job,
+                                    &style,
+                                    egui::FontSelection::Default,
+                                    egui::Align::Center,
+                                );
+                                ui.add(egui::Label::new(job).truncate()).on_hover_text(&o.reason);
+                            }
+                            None => {
+                                ui.label(RichText::new("-").weak());
+                            }
+                        });
+                    }
                     row.col(|ui| {
                         ui.add(egui::Label::new(RichText::new(c.folder()).weak()).truncate());
                     });
@@ -880,6 +1123,120 @@ impl App {
         }
         if let Some(p) = copy {
             ui.ctx().copy_text(p);
+        }
+        if let Some(i) = ask {
+            let path = self.cands[i].path.clone();
+            // Drop the short batch answer so the window waits for the detailed one.
+            self.opinions.remove(&path);
+            self.explain = Some(path);
+            let ctx = ui.ctx().clone();
+            self.start_ai(&ctx, vec![i], true);
+        }
+    }
+
+    fn ai_section(&mut self, ui: &mut egui::Ui) {
+        ui.strong("AI advisor (LM Studio)");
+        match &self.ai_state {
+            AiState::Checking => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Looking for LM Studio...");
+                });
+            }
+            AiState::Ready => {
+                ui.label(RichText::new("Connected").color(verdict_color(Verdict::Safe)));
+            }
+            AiState::Unavailable(e) => {
+                ui.label(RichText::new("Not available").weak()).on_hover_text(e);
+                ui.label(
+                    RichText::new("Start LM Studio's local server with a model loaded, then press Connect.")
+                        .small()
+                        .weak(),
+                );
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.ai_url).desired_width(170.0))
+                .on_hover_text(
+                    "Address of an OpenAI-compatible server. File paths are sent to it, so keep it on this computer.",
+                );
+            if ui
+                .add_enabled(
+                    !matches!(self.ai_state, AiState::Checking),
+                    egui::Button::new("Connect"),
+                )
+                .clicked()
+            {
+                self.check_ai();
+            }
+        });
+        if self.ai_ready() {
+            egui::ComboBox::from_id_salt("ai_model")
+                .selected_text(self.ai_model.clone())
+                .width(ui.available_width() - 8.0)
+                .show_ui(ui, |ui| {
+                    for m in &self.ai_models {
+                        ui.selectable_value(&mut self.ai_model, m.clone(), m);
+                    }
+                });
+            ui.label(
+                RichText::new(
+                    "Right-click an item and choose \"Ask AI\", or ask about all shown items below. \
+                               The model only gives opinions: it never ticks or removes anything.",
+                )
+                .small()
+                .weak(),
+            );
+        }
+        if let Some(e) = &self.ai_error {
+            ui.label(
+                RichText::new(format!("Last error: {e}"))
+                    .small()
+                    .color(ui.visuals().warn_fg_color),
+            );
+        }
+    }
+
+    fn explain_window(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.explain.clone() else { return };
+        let mut open = true;
+        egui::Window::new("AI opinion")
+            .open(&mut open)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&path).monospace().small());
+                ui.add_space(6.0);
+                match self.opinions.get(&path) {
+                    Some(o) => {
+                        ui.label(
+                            RichText::new(o.verdict.label())
+                                .strong()
+                                .size(18.0)
+                                .color(verdict_color(o.verdict)),
+                        );
+                        ui.label(&o.reason);
+                    }
+                    None if self.busy() => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("Asking {}...", self.ai_model));
+                        });
+                    }
+                    None => {
+                        ui.label(self.ai_error.as_deref().unwrap_or("No answer."));
+                    }
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "This is a guess by a local model from the path, size and date. Check before removing.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            });
+        if !open {
+            self.explain = None;
         }
     }
 
@@ -985,5 +1342,13 @@ impl App {
                 });
             });
         self.show_failures = open;
+    }
+}
+
+fn verdict_color(v: Verdict) -> Color32 {
+    match v {
+        Verdict::Safe => Color32::from_rgb(80, 170, 90),
+        Verdict::Caution => Color32::from_rgb(220, 150, 40),
+        Verdict::Keep => DANGER,
     }
 }
