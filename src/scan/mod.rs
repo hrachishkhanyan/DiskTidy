@@ -109,6 +109,30 @@ pub fn scan(roots: &[String], progress: &Progress, cancel: &AtomicBool) -> ScanR
     }
 }
 
+/// Drops roots that are the same as, or inside, another root.
+pub fn prune_nested_roots(roots: Vec<String>) -> Vec<String> {
+    fn norm(r: &str) -> String {
+        let mut s = r.replace('/', "\\");
+        if cfg!(windows) {
+            s = s.to_lowercase();
+        }
+        let trimmed = s.trim_end_matches('\\');
+        format!("{trimmed}\\")
+    }
+    let normed: Vec<String> = roots.iter().map(|r| norm(r)).collect();
+    let mut out: Vec<String> = Vec::new();
+    for (i, r) in roots.iter().enumerate() {
+        let inside_other = normed
+            .iter()
+            .enumerate()
+            .any(|(j, o)| j != i && normed[i].starts_with(o.as_str()) && (normed[i] != *o || j < i));
+        if !inside_other {
+            out.push(r.clone());
+        }
+    }
+    out
+}
+
 /// `Some('C')` for a whole-drive root such as `C:\`.
 pub fn drive_root_letter(root: &str) -> Option<char> {
     let b = root.as_bytes();
@@ -117,5 +141,19 @@ pub fn drive_root_letter(root: &str) -> Option<char> {
         Some(b[0].to_ascii_uppercase() as char)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn nested_roots_are_dropped() {
+        let r = |v: &[&str]| super::prune_nested_roots(v.iter().map(|s| s.to_string()).collect());
+        assert_eq!(r(&["C:\\", "C:\\Users\\me", "D:\\"]), vec!["C:\\", "D:\\"]);
+        assert_eq!(
+            r(&["C:\\Data", "C:\\Data\\", "C:\\Database"]),
+            vec!["C:\\Data", "C:\\Database"]
+        );
+        assert_eq!(r(&["/home/a/x", "/home/a"]), vec!["/home/a"]);
     }
 }

@@ -17,17 +17,22 @@ pub enum Cat {
     OldDownload,
     DevArtifact,
     LogDump,
+    Environment,
+    /// Duplicate copies that belong to an environment, package folder or app. Shown, never tickable.
+    InUseDuplicate,
 }
 
 impl Cat {
-    pub const ALL: [Cat; 7] = [
+    pub const ALL: [Cat; 9] = [
         Cat::Large,
         Cat::Old,
         Cat::Duplicate,
         Cat::TempCache,
         Cat::OldDownload,
         Cat::DevArtifact,
+        Cat::Environment,
         Cat::LogDump,
+        Cat::InUseDuplicate,
     ];
 
     pub fn bit(self) -> u16 {
@@ -43,6 +48,8 @@ impl Cat {
             Cat::OldDownload => "Old downloads",
             Cat::DevArtifact => "Dev build folders",
             Cat::LogDump => "Logs & crash dumps",
+            Cat::Environment => "Environments",
+            Cat::InUseDuplicate => "Duplicates in use",
         }
     }
 
@@ -58,6 +65,14 @@ impl Cat {
                  untouched for a while. They can be rebuilt."
             }
             Cat::LogDump => "Crash dumps and old, large log files.",
+            Cat::Environment => {
+                "Conda environments and Python virtual environments, as whole folders. If you no longer use one, \
+                 removing the whole folder frees its space safely (for conda, `conda env remove -n NAME` does the same)."
+            }
+            Cat::InUseDuplicate => {
+                "Identical copies that belong to a conda env, venv, package folder or installed app. Each owner needs \
+                 its own copy, so these cannot be ticked. Shown for information only."
+            }
         }
     }
 }
@@ -116,6 +131,77 @@ mod mark {
     pub const CACHEDIR_TAG: u8 = 1; // Cargo target dirs and other caches
     pub const PYVENV: u8 = 2;
     pub const DOTNET_PROJECT: u8 = 4;
+    pub const CONDA_META: u8 = 8; // has a conda-meta subfolder: a conda environment
+    pub const CONDA_BASE: u8 = 16; // has a condabin subfolder: the conda installation itself
+    pub const HAS_EXE: u8 = 32;
+    pub const HAS_DLL: u8 = 64;
+}
+
+/// A folder that owns the files below it: removing any single file breaks the owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerKind {
+    None,
+    CondaBase,
+    CondaEnv,
+    Venv,
+    SitePackages,
+    NodeModules,
+    Git,
+    Steam,
+    PackageCache,
+    App,
+}
+
+impl OwnerKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            OwnerKind::None => "",
+            OwnerKind::CondaBase => "conda installation",
+            OwnerKind::CondaEnv => "conda env",
+            OwnerKind::Venv => "Python venv",
+            OwnerKind::SitePackages => "Python packages",
+            OwnerKind::NodeModules => "node_modules",
+            OwnerKind::Git => "Git repository",
+            OwnerKind::Steam => "Steam library",
+            OwnerKind::PackageCache => "package cache",
+            OwnerKind::App => "app",
+        }
+    }
+
+    /// Owners that name what a user would recognize (an env or an app rather than "site-packages").
+    fn is_top_level(self) -> bool {
+        !matches!(self, OwnerKind::None | OwnerKind::SitePackages | OwnerKind::NodeModules)
+    }
+}
+
+const NO_OWNER: u32 = u32::MAX;
+
+fn owner_kind(lower: &str, marks: u8, parent_ctx: u16) -> OwnerKind {
+    if marks & mark::CONDA_META != 0 {
+        return if marks & mark::CONDA_BASE != 0 {
+            OwnerKind::CondaBase
+        } else {
+            OwnerKind::CondaEnv
+        };
+    }
+    if marks & mark::PYVENV != 0 {
+        return OwnerKind::Venv;
+    }
+    match lower {
+        "site-packages" | "dist-packages" => return OwnerKind::SitePackages,
+        "node_modules" => return OwnerKind::NodeModules,
+        ".git" => return OwnerKind::Git,
+        "steamapps" => return OwnerKind::Steam,
+        ".nuget" | ".m2" | ".gradle" | ".cargo" | ".rustup" | ".conda" | "pkgs" => return OwnerKind::PackageCache,
+        _ => {}
+    }
+    // A folder holding both programs and their libraries is an installed (or portable) app,
+    // unless it is one of the user's own top-level folders such as Downloads or Desktop.
+    let top = ctx::DRIVE_ROOT | ctx::USERS_DIR | ctx::PROFILE;
+    if marks & mark::HAS_EXE != 0 && marks & mark::HAS_DLL != 0 && parent_ctx & top == 0 {
+        return OwnerKind::App;
+    }
+    OwnerKind::None
 }
 
 pub struct Context {
@@ -126,13 +212,21 @@ pub struct Context {
     /// Ctx bits that apply to this node's children (inherited bits + this folder's own role).
     child_ctx: Vec<u16>,
     marks: Vec<u8>,
+    /// For folders: what kind of owner the folder itself is.
+    pub owner_kind: Vec<OwnerKind>,
+    /// For folders: the nearest owner folder at or above it (what owns its children).
+    child_owner: Vec<u32>,
 }
 
 impl Context {
     pub fn compute(store: &Store) -> Context {
         let n = store.len();
         let nodes = &store.nodes;
-        let mut total: Vec<u64> = nodes.iter().map(|x| x.size).collect();
+        // Hard-linked files share their data with another name, so removing them frees nothing.
+        let mut total: Vec<u64> = nodes
+            .iter()
+            .map(|x| if x.flags & flag::HARDLINK != 0 { 0 } else { x.size })
+            .collect();
         let mut newest: Vec<i64> = nodes.iter().map(|x| x.mtime).collect();
         let mut marks = vec![0u8; n];
         for i in (0..n).rev() {
@@ -143,33 +237,52 @@ impl Context {
             let p = p as usize;
             total[p] += total[i];
             newest[p] = newest[p].max(newest[i]);
-            if !nodes[i].is_dir() {
-                let name = store.name(i as u32);
-                if name == "CACHEDIR.TAG" {
-                    marks[p] |= mark::CACHEDIR_TAG;
-                } else if name == "pyvenv.cfg" {
-                    marks[p] |= mark::PYVENV;
-                } else if has_ext(name, &["csproj", "vbproj", "fsproj"]) {
-                    marks[p] |= mark::DOTNET_PROJECT;
+            let name = store.name(i as u32);
+            if nodes[i].is_dir() {
+                if name.eq_ignore_ascii_case("conda-meta") {
+                    marks[p] |= mark::CONDA_META;
+                } else if name.eq_ignore_ascii_case("condabin") {
+                    marks[p] |= mark::CONDA_BASE;
                 }
+            } else if name == "CACHEDIR.TAG" {
+                marks[p] |= mark::CACHEDIR_TAG;
+            } else if name == "pyvenv.cfg" {
+                marks[p] |= mark::PYVENV;
+            } else if has_ext(name, &["csproj", "vbproj", "fsproj"]) {
+                marks[p] |= mark::DOTNET_PROJECT;
+            } else if has_ext(name, &["exe"]) {
+                marks[p] |= mark::HAS_EXE;
+            } else if has_ext(name, &["dll"]) {
+                marks[p] |= mark::HAS_DLL;
             }
         }
         let mut child_ctx = vec![0u16; n];
+        let mut owner_kind_v = vec![OwnerKind::None; n];
+        let mut child_owner = vec![NO_OWNER; n];
         for i in 0..n {
             let node = nodes[i];
             if !node.is_dir() {
                 continue;
             }
+            let lower = store.name(i as u32).to_lowercase();
+            let (parent_ctx, parent_owner) = match node.parent {
+                NO_PARENT => (0, NO_OWNER),
+                p => (child_ctx[p as usize], child_owner[p as usize]),
+            };
             child_ctx[i] = if node.parent == NO_PARENT {
                 root_ctx(store.name(i as u32))
             } else {
-                let parent_ctx = child_ctx[node.parent as usize];
-                let lower = store.name(i as u32).to_lowercase();
                 let mut c = folder_ctx(parent_ctx, &lower, node.flags);
                 if is_covering_folder(parent_ctx, &lower, marks[i], marks[node.parent as usize]) {
                     c |= ctx::COVERED;
                 }
                 c
+            };
+            owner_kind_v[i] = owner_kind(&lower, marks[i], parent_ctx);
+            child_owner[i] = if owner_kind_v[i] != OwnerKind::None {
+                i as u32
+            } else {
+                parent_owner
             };
         }
         Context {
@@ -177,7 +290,37 @@ impl Context {
             newest,
             child_ctx,
             marks,
+            owner_kind: owner_kind_v,
+            child_owner,
         }
+    }
+
+    /// The nearest owner folder above node `i`, if any.
+    pub fn owner_of(&self, store: &Store, i: usize) -> Option<u32> {
+        match store.nodes[i].parent {
+            NO_PARENT => None,
+            p => Some(self.child_owner[p as usize]).filter(|&o| o != NO_OWNER),
+        }
+    }
+
+    /// "conda env 'stable_dif'": names the most recognizable owner of node `i`.
+    pub fn owner_label(&self, store: &Store, i: usize) -> Option<String> {
+        let nearest = self.owner_of(store, i)?;
+        let mut o = Some(nearest);
+        let mut chosen = nearest;
+        while let Some(cur) = o {
+            if self.owner_kind[cur as usize].is_top_level() {
+                chosen = cur;
+                break;
+            }
+            o = self.owner_of(store, cur as usize);
+        }
+        let kind = self.owner_kind[chosen as usize];
+        let name_node = match (kind, store.nodes[chosen as usize].parent) {
+            (OwnerKind::Git, p) if p != NO_PARENT => p,
+            _ => chosen,
+        };
+        Some(format!("{} '{}'", kind.label(), store.name(name_node)))
     }
 
     /// The context a node lives in, i.e. its parent's child context.
@@ -368,6 +511,10 @@ pub struct Candidate {
     /// Byte index where the file name starts in `path`.
     pub name_at: usize,
     pub checked: bool,
+    /// Only shown for information (e.g. a duplicate an environment needs): cannot be ticked.
+    pub locked: bool,
+    /// Who owns it (in-use duplicates) or what it is (environments).
+    pub note: Option<String>,
 }
 
 impl Candidate {
@@ -428,12 +575,16 @@ pub fn classify(store: &Store, cx: &Context, s: &Settings, dups: &HashMap<u32, u
                     }
                 }
                 Some(Cat::DevArtifact) => {
-                    if older(cx.newest[i], s.dev_days) && cx.total[i] >= MB {
+                    // Not inside an app or environment, which may need its node_modules etc.
+                    if older(cx.newest[i], s.dev_days) && cx.total[i] >= MB && cx.owner_of(store, i).is_none() {
                         cats |= Cat::DevArtifact.bit();
                     }
                 }
                 Some(k) if cx.total[i] > 0 => cats |= k.bit(),
                 _ => {}
+            }
+            if matches!(cx.owner_kind[i], OwnerKind::CondaEnv | OwnerKind::Venv) && cx.total[i] >= MB {
+                cats |= Cat::Environment.bit();
             }
         } else {
             let name = store.name(i as u32);
@@ -449,7 +600,8 @@ pub fn classify(store: &Store, cx: &Context, s: &Settings, dups: &HashMap<u32, u
             if c & ctx::DOWNLOADS != 0 && has_ext(name, DOWNLOAD_EXTS) && older(n.mtime, s.download_days) {
                 cats |= Cat::OldDownload.bit();
             }
-            if plain_file_ok(store, cx, s, i) {
+            let owned = cx.owner_of(store, i).is_some();
+            if !owned && plain_file_ok(store, cx, s, i) {
                 if n.size >= s.large_mb * MB {
                     cats |= Cat::Large.bit();
                 }
@@ -458,7 +610,11 @@ pub fn classify(store: &Store, cx: &Context, s: &Settings, dups: &HashMap<u32, u
                 }
             }
             if dups.contains_key(&(i as u32)) {
-                cats |= Cat::Duplicate.bit();
+                cats |= if owned {
+                    Cat::InUseDuplicate.bit()
+                } else {
+                    Cat::Duplicate.bit()
+                };
             }
         }
         if cats != 0 {
@@ -482,6 +638,14 @@ pub fn classify(store: &Store, cx: &Context, s: &Settings, dups: &HashMap<u32, u
                 path,
                 name_at,
                 checked: false,
+                locked: cats & !Cat::InUseDuplicate.bit() == 0,
+                note: if cats & Cat::InUseDuplicate.bit() != 0 {
+                    cx.owner_label(store, i as usize)
+                } else if cats & Cat::Environment.bit() != 0 {
+                    Some(cx.owner_kind[i as usize].label().to_string())
+                } else {
+                    None
+                },
             }
         })
         .collect()
@@ -625,5 +789,102 @@ mod tests {
             .find(|&i| st.path(i).replace('/', "\\") == "C:\\Users\\bob\\proj\\web\\node_modules")
             .unwrap();
         assert_eq!(cx.total[nm as usize], 920 * MB);
+    }
+
+    #[test]
+    fn owners() {
+        let dll = "Lib\\site-packages\\torch\\lib\\cublasLt64_12.dll";
+        let st = build(&[
+            ("Users\\bob\\miniconda3\\condabin\\conda.bat", 1000, 10, 0),
+            ("Users\\bob\\miniconda3\\conda-meta\\history", 1000, 10, 0),
+            ("Users\\bob\\miniconda3\\pkgs\\torch\\big.tar.bz2", 900 * MB, 900, 0),
+            (
+                "Users\\bob\\miniconda3\\envs\\stable_dif\\conda-meta\\history",
+                100,
+                480,
+                0,
+            ),
+            (
+                &format!("Users\\bob\\miniconda3\\envs\\stable_dif\\{dll}"),
+                643 * MB,
+                480,
+                0,
+            ),
+            (
+                "Users\\bob\\miniconda3\\envs\\pyramfit\\conda-meta\\history",
+                100,
+                300,
+                0,
+            ),
+            (
+                &format!("Users\\bob\\miniconda3\\envs\\pyramfit\\{dll}"),
+                643 * MB,
+                300,
+                0,
+            ),
+            ("Users\\bob\\Documents\\cublasLt64_12.dll", 643 * MB, 10, 0),
+            ("Users\\bob\\Tools\\Blender\\blender.exe", 50 * MB, 900, 0),
+            ("Users\\bob\\Tools\\Blender\\python311.dll", 5 * MB, 900, 0),
+            ("Users\\bob\\Tools\\Blender\\4.0\\datafiles\\big.dat", 900 * MB, 900, 0),
+            (
+                "Users\\bob\\Tools\\Blender\\resources\\app\\node_modules\\x.js",
+                20 * MB,
+                900,
+                0,
+            ),
+            ("Users\\bob\\Downloads\\setup.exe", 5 * MB, 200, 0),
+            ("Users\\bob\\Downloads\\helper.dll", 5 * MB, 200, 0),
+            ("Users\\bob\\Downloads\\huge.iso", 900 * MB, 900, 0),
+            ("Users\\bob\\proj\\py\\.venv\\pyvenv.cfg", 100, 100, 0),
+            (
+                "Users\\bob\\proj\\py\\.venv\\Lib\\site-packages\\numpy\\core.dll",
+                30 * MB,
+                100,
+                0,
+            ),
+        ]);
+        let cx = Context::compute(&st);
+        let find = |p: &str| (0..st.len() as u32).find(|&i| st.path(i).replace('/', "\\") == format!("C:\\{p}"));
+        let dll_nodes = [
+            find(&format!("Users\\bob\\miniconda3\\envs\\stable_dif\\{dll}")).unwrap(),
+            find(&format!("Users\\bob\\miniconda3\\envs\\pyramfit\\{dll}")).unwrap(),
+            find("Users\\bob\\Documents\\cublasLt64_12.dll").unwrap(),
+        ];
+        let dups: HashMap<u32, u32> = dll_nodes.iter().map(|&n| (n, 1)).collect();
+        let cands = classify(&st, &cx, &Settings::default(), &dups, NOW);
+        let get = |p: &str| cands.iter().find(|c| c.path.replace('/', "\\") == format!("C:\\{p}"));
+
+        let env_copy = get(&format!("Users\\bob\\miniconda3\\envs\\stable_dif\\{dll}")).unwrap();
+        assert_eq!(
+            env_copy.cats,
+            Cat::InUseDuplicate.bit(),
+            "in-use copy must not be Large/Old/Duplicate"
+        );
+        assert!(env_copy.locked);
+        assert_eq!(env_copy.note.as_deref(), Some("conda env 'stable_dif'"));
+
+        let loose = get("Users\\bob\\Documents\\cublasLt64_12.dll").unwrap();
+        assert!(loose.has(Cat::Duplicate) && loose.has(Cat::Large) && !loose.locked);
+
+        let env = get("Users\\bob\\miniconda3\\envs\\stable_dif").unwrap();
+        assert!(env.has(Cat::Environment) && !env.locked);
+        assert_eq!(env.size, 643 * MB + 100);
+        assert!(
+            get("Users\\bob\\miniconda3").is_none(),
+            "the conda installation itself is not an environment"
+        );
+        assert!(get("Users\\bob\\miniconda3\\pkgs\\torch\\big.tar.bz2").is_none());
+
+        assert!(
+            get("Users\\bob\\Tools\\Blender\\4.0\\datafiles\\big.dat").is_none(),
+            "inside an app"
+        );
+        assert!(get("Users\\bob\\Tools\\Blender\\resources\\app\\node_modules").is_none());
+        // Downloads holds an .exe and a .dll but is the user's folder, not an app.
+        assert!(get("Users\\bob\\Downloads\\huge.iso").is_some_and(|c| c.has(Cat::Large)));
+
+        let venv = get("Users\\bob\\proj\\py\\.venv").unwrap();
+        assert!(venv.has(Cat::Environment) && venv.has(Cat::DevArtifact));
+        assert_eq!(venv.note.as_deref(), Some("Python venv"));
     }
 }

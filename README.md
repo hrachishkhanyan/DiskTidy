@@ -9,13 +9,35 @@ probably safe to remove, and removes only what you tick after you review the lis
 |---|---|---|
 | Large files | Big files anywhere in your own folders | 500 MB or more |
 | Old files | Files nobody has changed in a long time | Not modified for 365 days and 50 MB or more |
-| Duplicates | Files with identical content (compared byte-for-byte via hashes) | 1 MB or more |
+| Duplicates | Loose copies with identical content in your own folders (compared by content hashes) | 1 MB or more |
 | Temp & cache | Items in `AppData\Local\Temp`, browser and app caches (Chrome, Edge, Teams, VS Code, ...) | Temp items older than 2 days |
 | Old downloads | Installers, disk images and archives in `Downloads` | Older than 90 days |
 | Dev build folders | `node_modules`, Rust `target`, Python `venv`/`__pycache__`, .NET `bin`/`obj`, `.next`, ... | Project untouched for 30 days |
+| Environments | Conda environments and Python venvs, offered as whole folders | Any size from 1 MB |
 | Logs & crash dumps | `.dmp` crash dumps, `CrashDumps` folders, large old `.log` files | Logs older than 30 days and 1 MB or more |
+| Duplicates in use | Copies that an environment, package folder or app needs (information only, cannot be ticked) | 1 MB or more |
 
 All rules can be changed in the left panel; the list updates instantly without rescanning.
+
+## Needed vs. unneeded files
+
+Some folders own the files inside them: removing any single file breaks the owner. DiskTidy
+recognizes these owners:
+
+- conda environments (a `conda-meta` subfolder) and the conda installation itself (`condabin`)
+- Python venvs (`pyvenv.cfg`), `site-packages`, `node_modules`
+- Git internals (`.git`), Steam libraries (`steamapps`)
+- package caches (`.nuget`, `.m2`, `.gradle`, `.cargo`, `.rustup`, `.conda`, conda `pkgs`)
+- installed or portable apps: a folder holding both `.exe` and `.dll` files
+  (except your own top-level folders such as Downloads or Desktop)
+
+Files inside an owner are never offered as large, old or duplicate, and dev build folders inside
+an owner are left alone. Identical copies inside owners appear under **Duplicates in use** with the
+owner's name ("Needed by conda env 'stable_dif'") and cannot be ticked. To free space held by an
+environment, remove the whole environment from the **Environments** list.
+
+Files with more than one name (hard links, which conda uses to share package files between
+environments) are never counted as duplicates, because removing one name frees nothing.
 
 ## Safety
 
@@ -30,8 +52,9 @@ All rules can be changed in the left panel; the list updates instantly without r
   junctions. Every path is checked again right before removal.
 - `AppData` is left out of the large/old/duplicate rules unless you turn it on, because
   programs keep their data there (for example Docker's and WSL's virtual disks).
-- "Tick extra duplicate copies" keeps the oldest copy of each group. The confirmation warns
-  you if every copy of a group is ticked.
+- "Tick extra duplicate copies" keeps the oldest loose copy of each group and never ticks copies
+  that are in use. The confirmation warns you if every copy of a group is ticked.
+- If you scan a drive and also add a folder on it, the folder is not indexed twice.
 
 ## Speed
 

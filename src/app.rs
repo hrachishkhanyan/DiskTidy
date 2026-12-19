@@ -66,6 +66,8 @@ pub struct App {
     cands: Vec<Candidate>,
     stats: HashMap<Option<Cat>, CatStat>,
     dup_copies: HashMap<u32, usize>,
+    /// Per duplicate group: how many copies belong to an environment or app.
+    dup_in_use: HashMap<u32, usize>,
     view: Vec<usize>,
     view_dirty: bool,
     filter: Option<Cat>,
@@ -107,6 +109,7 @@ impl App {
             cands: Vec::new(),
             stats: HashMap::new(),
             dup_copies: HashMap::new(),
+            dup_in_use: HashMap::new(),
             view: Vec::new(),
             view_dirty: true,
             filter: None,
@@ -147,6 +150,8 @@ impl App {
     fn start_scan(&mut self, ctx: &egui::Context) {
         let mut roots: Vec<String> = self.drives.iter().filter(|d| d.1).map(|d| d.0.root.clone()).collect();
         roots.extend(self.folders.iter().cloned());
+        // A folder inside a ticked drive would otherwise be indexed twice and look like duplicates of itself.
+        let roots = scan::prune_nested_roots(roots);
         if roots.is_empty() {
             self.status = "Tick at least one drive or add a folder to scan.".into();
             return;
@@ -188,7 +193,7 @@ impl App {
             .cands
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.checked)
+            .filter(|(_, c)| c.checked && !c.locked)
             .map(|(i, c)| delete::Item {
                 cand: i,
                 path: c.path.clone(),
@@ -306,13 +311,19 @@ impl App {
             cands.retain(|c| !self.is_removed(&data.store, c.node));
         }
         for c in &mut cands {
-            c.checked = checked.contains(&c.node);
+            c.checked = checked.contains(&c.node) && !c.locked;
         }
         let mut stats: HashMap<Option<Cat>, CatStat> = HashMap::new();
+        let mut in_use: HashMap<u32, usize> = HashMap::new();
         for c in &cands {
-            let all = stats.entry(None).or_default();
-            all.count += 1;
-            all.size += c.size;
+            if c.has(Cat::InUseDuplicate) {
+                *in_use.entry(c.dup_group).or_default() += 1;
+            }
+            if !c.locked {
+                let all = stats.entry(None).or_default();
+                all.count += 1;
+                all.size += c.size;
+            }
             for cat in Cat::ALL {
                 if c.has(cat) {
                     let s = stats.entry(Some(cat)).or_default();
@@ -324,6 +335,7 @@ impl App {
         self.cands = cands;
         self.stats = stats;
         self.dup_copies = copies;
+        self.dup_in_use = in_use;
         self.view_dirty = true;
     }
 
@@ -346,7 +358,7 @@ impl App {
         let mut view: Vec<usize> = (0..self.cands.len())
             .filter(|&i| {
                 let c = &self.cands[i];
-                filter.is_none_or(|f| c.has(f)) && (needle.is_empty() || c.path.to_lowercase().contains(&needle))
+                filter.map_or(!c.locked, |f| c.has(f)) && (needle.is_empty() || c.path.to_lowercase().contains(&needle))
             })
             .collect();
         let (col, desc) = self.sort;
@@ -385,12 +397,23 @@ impl App {
                 Cat::Large => "Large".to_string(),
                 Cat::Old => format!("Old ({})", fmt::age(c.mtime, self.now)),
                 Cat::Duplicate => {
-                    format!(
-                        "Duplicate #{} ({} copies)",
-                        c.dup_group,
-                        self.dup_copies.get(&c.dup_group).unwrap_or(&0)
-                    )
+                    let copies = self.dup_copies.get(&c.dup_group).copied().unwrap_or(0);
+                    match self.dup_in_use.get(&c.dup_group).copied().unwrap_or(0) {
+                        0 => format!("Duplicate #{} ({copies} copies)", c.dup_group),
+                        n => format!("Duplicate #{} ({copies} copies, {n} in use elsewhere)", c.dup_group),
+                    }
                 }
+                Cat::InUseDuplicate => format!(
+                    "Needed by {} (duplicate #{}, {} copies)",
+                    c.note.as_deref().unwrap_or("an app"),
+                    c.dup_group,
+                    self.dup_copies.get(&c.dup_group).copied().unwrap_or(0)
+                ),
+                Cat::Environment => format!(
+                    "{} (last changed {})",
+                    c.note.as_deref().unwrap_or("Environment"),
+                    fmt::age(c.mtime, self.now)
+                ),
                 Cat::TempCache => "Temp/cache".into(),
                 Cat::OldDownload => "Old download".into(),
                 Cat::DevArtifact => "Dev build folder".into(),
@@ -430,7 +453,7 @@ impl App {
     fn fully_ticked_groups(&self) -> usize {
         let mut per: HashMap<u32, (usize, usize)> = HashMap::new();
         for c in &self.cands {
-            if c.dup_group != 0 && c.has(Cat::Duplicate) {
+            if c.dup_group != 0 && (c.has(Cat::Duplicate) || c.has(Cat::InUseDuplicate)) {
                 let e = per.entry(c.dup_group).or_default();
                 e.0 += 1;
                 if c.checked {
@@ -666,7 +689,8 @@ impl App {
                 let busy = self.busy();
                 if ui.add_enabled(!busy, egui::Button::new("Tick all shown")).clicked() {
                     for &i in &self.view {
-                        self.cands[i].checked = true;
+                        let c = &mut self.cands[i];
+                        c.checked = !c.locked;
                     }
                 }
                 if ui.add_enabled(!busy, egui::Button::new("Untick all shown")).clicked() {
@@ -793,7 +817,15 @@ impl App {
                     let why = self.why(&self.cands[i]);
                     let c = &mut self.cands[i];
                     row.col(|ui| {
-                        ui.checkbox(&mut c.checked, "");
+                        let tip = if c.locked {
+                            "Needed by an environment or app: cannot be removed here"
+                        } else {
+                            ""
+                        };
+                        let r = ui.add_enabled(!c.locked, egui::Checkbox::without_text(&mut c.checked));
+                        if c.locked {
+                            r.on_disabled_hover_text(tip);
+                        }
                     });
                     row.col(|ui| {
                         let name = if c.is_dir {
@@ -826,7 +858,8 @@ impl App {
                         ui.label(fmt::date(c.mtime));
                     });
                     row.col(|ui| {
-                        ui.add(egui::Label::new(why).truncate());
+                        ui.add(egui::Label::new(why.as_str()).truncate())
+                            .on_hover_text(why.as_str());
                     });
                     row.col(|ui| {
                         ui.add(egui::Label::new(RichText::new(c.folder()).weak()).truncate());
