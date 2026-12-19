@@ -122,7 +122,7 @@ impl App {
         let (tx, rx) = unbounded();
         let url = self.ai_url.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(ai::Client::new(&url, Duration::from_secs(3)).models());
+            let _ = tx.send(ai::Client::new(&url, Duration::from_secs(10)).models());
         });
         self.ai_check = Some(rx);
         self.ai_state = AiState::Checking;
@@ -1147,12 +1147,8 @@ impl App {
                 ui.label(RichText::new("Connected").color(verdict_color(Verdict::Safe)));
             }
             AiState::Unavailable(e) => {
-                ui.label(RichText::new("Not available").weak()).on_hover_text(e);
-                ui.label(
-                    RichText::new("Start LM Studio's local server with a model loaded, then press Connect.")
-                        .small()
-                        .weak(),
-                );
+                ui.label(RichText::new("Not available").weak());
+                ui.label(RichText::new(e.as_str()).small().color(ui.visuals().warn_fg_color));
             }
         }
         ui.horizontal(|ui| {

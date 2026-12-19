@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-pub const DEFAULT_URL: &str = "http://localhost:1234/v1";
+// 127.0.0.1 rather than localhost: on Windows, localhost tries IPv6 (::1) first, and a refused
+// connection there takes about two seconds before the IPv4 address LM Studio listens on is tried.
+pub const DEFAULT_URL: &str = "http://127.0.0.1:1234/v1";
 /// Items per request: small enough for an 8K context and a quick answer.
 pub const BATCH: usize = 15;
 
@@ -71,7 +73,7 @@ impl Client {
             .into();
         Client {
             agent,
-            base: base.trim().trim_end_matches('/').to_string(),
+            base: normalize_url(base),
         }
     }
 
@@ -81,10 +83,10 @@ impl Client {
             .agent
             .get(format!("{}/models", self.base))
             .call()
-            .map_err(|e| e.to_string())?
+            .map_err(|e| explain_error(&e, &self.base))?
             .body_mut()
             .read_json()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{} answered, but not like LM Studio: {e}", self.base))?;
         let mut ids: Vec<String> = v["data"]
             .as_array()
             .ok_or("unexpected answer from /models")?
@@ -103,14 +105,53 @@ impl Client {
             .agent
             .post(format!("{}/chat/completions", self.base))
             .send_json(&body)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| explain_error(&e, &self.base))?
             .body_mut()
             .read_json()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("could not read the server's answer: {e}"))?;
         let content = v["choices"][0]["message"]["content"]
             .as_str()
             .ok_or("the model returned no answer")?;
         parse_answer(content, items)
+    }
+}
+
+/// Trims the address, uses 127.0.0.1 for localhost (see DEFAULT_URL) and adds `/v1` when the
+/// address has no path, e.g. `http://127.0.0.1:1234`.
+pub fn normalize_url(url: &str) -> String {
+    let mut u = url.trim().trim_end_matches('/').to_string();
+    if !u.contains("://") {
+        u = format!("http://{u}");
+    }
+    let scheme_end = u.find("://").map_or(0, |i| i + 3);
+    let rest = &u[scheme_end..];
+    let host_end = rest.find([':', '/']).unwrap_or(rest.len());
+    if rest[..host_end].eq_ignore_ascii_case("localhost") {
+        u = format!("{}127.0.0.1{}", &u[..scheme_end], &rest[host_end..]);
+    }
+    if !u[scheme_end..].contains('/') {
+        u.push_str("/v1");
+    }
+    u
+}
+
+/// Turns a connection error into something a user can act on.
+fn explain_error(e: &ureq::Error, base: &str) -> String {
+    match e {
+        ureq::Error::StatusCode(code @ (401 | 403)) => format!(
+            "{base} refused the request (HTTP {code}). If authentication is turned on in LM Studio's server \
+             settings, turn it off."
+        ),
+        ureq::Error::StatusCode(404) => {
+            format!("{base} has no such API (HTTP 404). The address should end in /v1, e.g. {DEFAULT_URL}")
+        }
+        ureq::Error::StatusCode(code) => format!("{base} answered with an error (HTTP {code})."),
+        ureq::Error::Timeout(_) => format!("No answer from {base} in time."),
+        ureq::Error::HostNotFound => format!("Unknown host in {base}."),
+        ureq::Error::ConnectionFailed | ureq::Error::Io(_) => format!(
+            "Could not connect to {base} ({e}). Start the server in LM Studio (Developer tab) and check the port."
+        ),
+        _ => format!("{base}: {e}"),
     }
 }
 
@@ -251,6 +292,22 @@ mod tests {
             .is_err()
         );
         assert!(parse_answer("no json here", &items).is_err());
+    }
+
+    #[test]
+    fn urls_are_normalized() {
+        assert_eq!(normalize_url("http://localhost:1234/v1/"), "http://127.0.0.1:1234/v1");
+        assert_eq!(normalize_url(" http://127.0.0.1:1234 "), "http://127.0.0.1:1234/v1");
+        assert_eq!(normalize_url("localhost:1234"), "http://127.0.0.1:1234/v1");
+        assert_eq!(normalize_url("http://LocalHost:1234/v1"), "http://127.0.0.1:1234/v1");
+        assert_eq!(
+            normalize_url("http://192.168.1.5:1234/v1"),
+            "http://192.168.1.5:1234/v1"
+        );
+        assert_eq!(
+            normalize_url("http://localhostish:1234/v1"),
+            "http://localhostish:1234/v1"
+        );
     }
 
     #[test]

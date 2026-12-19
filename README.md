@@ -31,7 +31,8 @@ at most one listed folder, so the sizes add up. These folders are not part of "E
 ## AI advisor (optional, LM Studio)
 
 If [LM Studio](https://lmstudio.ai) is running its local server with a model loaded, DiskTidy finds
-it at `http://localhost:1234/v1` (the address can be changed in the left panel) and adds:
+it at `http://127.0.0.1:1234/v1` (the address can be changed in the left panel; `localhost` is
+treated as `127.0.0.1`, which avoids a two-second IPv6 delay on Windows) and adds:
 
 - an **AI opinion** column: *Safe*, *Caution* or *Keep*, with a one-line reason;
 - **Ask AI about N shown items**: sends the items in the current list (up to 200, in batches of 15);
