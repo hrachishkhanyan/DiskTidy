@@ -14,7 +14,7 @@ probably safe to remove, and removes only what you tick after you review the lis
 | Old downloads | Installers, disk images and archives in `Downloads` | Older than 90 days |
 | Dev build folders | `node_modules`, Rust `target`, Python `venv`/`__pycache__`, .NET `bin`/`obj`, `.next`, Unreal `Intermediate`/`DerivedDataCache`, Unity `Library`/`Temp`/`obj`/`Logs`, ... | Project untouched for 30 days |
 | Environments | Conda environments and Python venvs, offered as whole folders | Any size from 1 MB |
-| Re-downloadable caches | Downloaded models (Hugging Face, PyTorch, LM Studio) and package or tool caches (`~\.cache`, pip, npm, Gradle, Maven, NuGet, Cargo, Expo), each as a whole folder | 1 MB or more |
+| Re-downloadable caches | Downloaded models (Hugging Face, PyTorch, LM Studio) and package or tool caches (`~\.cache`, pip, uv, Poetry, npm, Yarn, rattler, Gradle, Maven, NuGet, Cargo, Expo), each as a whole folder | 1 MB or more |
 | Logs & crash dumps | `.dmp` crash dumps, `CrashDumps` folders, large old `.log` files | Logs older than 30 days and 1 MB or more |
 | Unexplained big folders | Folders holding a lot of space that no other rule explains (review only, never bulk-ticked) | 1 GB or more |
 | Duplicates in use | Copies that an environment, package folder or app needs (information only, cannot be ticked) | 1 MB or more |

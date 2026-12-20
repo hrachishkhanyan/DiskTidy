@@ -78,8 +78,8 @@ impl Cat {
                  removing the whole folder frees its space safely (for conda, `conda env remove -n NAME` does the same)."
             }
             Cat::Redownload => {
-                "Downloaded models (Hugging Face, PyTorch, LM Studio) and package or tool caches (~\\.cache, pip, npm, \
-                 Gradle, Maven, NuGet, Cargo, Expo), each as a whole folder. Programs download what they need again, \
+                "Downloaded models (Hugging Face, PyTorch, LM Studio) and package or tool caches (~\\.cache, pip, uv, Poetry, npm, Yarn, \
+                 rattler, Gradle, Maven, NuGet, Cargo, Expo), each as a whole folder. Programs download what they need again, \
                  which costs time and bandwidth."
             }
             Cat::BigFolder => {
@@ -523,6 +523,13 @@ fn is_redownload_cache(rel: &str) -> bool {
         [".lmstudio", "models", _, _] => true,
         [".gradle", "caches"] | [".m2", "repository"] | [".nuget", "packages"] | [".cargo", "registry"] => true,
         [".npm", "_cacache"] | ["appdata", "local", "npm-cache"] => true,
+        // Package managers that keep their download cache in a folder named "cache" in AppData\Local.
+        [
+            "appdata",
+            "local",
+            "pip" | "uv" | "yarn" | "rattler" | "pypoetry",
+            "cache",
+        ] => true,
         _ => false,
     }
 }
@@ -1132,35 +1139,61 @@ mod tests {
     fn caches_tools_and_game_projects() {
         let gb = 1024 * MB;
         let hf = "Users\\hrach\\.cache\\huggingface\\hub\\models--openai--clip-vit-large-patch14";
-        let lms_dll = "Users\\hrach\\.lmstudio\\extensions\\backends\\vendor\\win-llama-cuda12-vendor-v2\\cublasLt64_12.dll";
+        let lms_dll =
+            "Users\\hrach\\.lmstudio\\extensions\\backends\\vendor\\win-llama-cuda12-vendor-v2\\cublasLt64_12.dll";
         let ue = "Users\\hrach\\Documents\\Unreal Projects\\TheThreshold";
         let st = build(&[
             (&format!("{hf}\\snapshots\\32bd\\model.safetensors"), 1600 * MB, 480, 0),
             (&format!("{hf}\\blobs\\a2bf730a"), 1600 * MB, 480, 0),
             ("Users\\hrach\\.cache\\pip\\http\\blob", 50 * MB, 100, 0),
+            ("Users\\hrach\\AppData\\Local\\pip\\cache\\http-v2\\a", 26 * gb, 30, 0),
+            ("Users\\hrach\\AppData\\Local\\Yarn\\Cache\\v6\\b", 2 * gb, 30, 0),
+            ("Users\\hrach\\AppData\\Local\\NVIDIA\\DXCache\\c", 4 * gb, 1, 0),
             (lms_dll, 643 * MB, 660, 0),
             ("Users\\hrach\\Downloads\\cublasLt64_12.dll", 643 * MB, 660, 0),
-            ("Users\\hrach\\.lmstudio\\models\\lmstudio-community\\gemma-4-12b\\model.gguf", 7 * gb, 30, 0),
+            (
+                "Users\\hrach\\.lmstudio\\models\\lmstudio-community\\gemma-4-12b\\model.gguf",
+                7 * gb,
+                30,
+                0,
+            ),
             ("Users\\hrach\\.expo\\expo-go\\2e9250921a", 197 * MB, 190, 0),
             ("Users\\hrach\\.expo\\state.json", 1000, 1, 0),
             (&format!("{ue}\\TheThreshold.uproject"), 5000, 40, 0),
-            (&format!("{ue}\\Content\\Gothic_Cathedral\\Maps\\Gothic_Cathedral.umap"), 233 * MB, 40, 0),
+            (
+                &format!("{ue}\\Content\\Gothic_Cathedral\\Maps\\Gothic_Cathedral.umap"),
+                233 * MB,
+                40,
+                0,
+            ),
             (&format!("{ue}\\Intermediate\\Build\\x.obj"), 2 * gb, 60, 0),
             (&format!("{ue}\\DerivedDataCache\\ddc.bin"), 3 * gb, 60, 0),
             (&format!("{ue}\\Saved\\Autosaves\\a.umap"), 100 * MB, 60, 0),
-            ("Users\\hrach\\Downloads\\Gothic_Cathedral\\Maps\\Gothic_Cathedral.umap", 233 * MB, 40, 0),
+            (
+                "Users\\hrach\\Downloads\\Gothic_Cathedral\\Maps\\Gothic_Cathedral.umap",
+                233 * MB,
+                40,
+                0,
+            ),
             ("Users\\hrach\\Projects\\Game\\Assets\\huge.psd", 900 * MB, 900, 0),
             ("Users\\hrach\\Projects\\Game\\ProjectSettings\\x.asset", 1000, 900, 0),
             ("Users\\hrach\\Projects\\Game\\Library\\cache.bin", 5 * gb, 60, 0),
         ]);
         let cx = Context::compute(&st);
-        let find = |p: &str| (0..st.len() as u32).find(|&i| st.path(i).replace('/', "\\") == format!("C:\\{p}")).unwrap();
+        let find = |p: &str| {
+            (0..st.len() as u32)
+                .find(|&i| st.path(i).replace('/', "\\") == format!("C:\\{p}"))
+                .unwrap()
+        };
         let ue_map = format!("{ue}\\Content\\Gothic_Cathedral\\Maps\\Gothic_Cathedral.umap");
         let dups: HashMap<u32, u32> = [
             (find(lms_dll), 1),
             (find("Users\\hrach\\Downloads\\cublasLt64_12.dll"), 1),
             (find(&ue_map), 2),
-            (find("Users\\hrach\\Downloads\\Gothic_Cathedral\\Maps\\Gothic_Cathedral.umap"), 2),
+            (
+                find("Users\\hrach\\Downloads\\Gothic_Cathedral\\Maps\\Gothic_Cathedral.umap"),
+                2,
+            ),
         ]
         .into_iter()
         .collect();
@@ -1173,7 +1206,19 @@ mod tests {
         assert_eq!(model.size, 3200 * MB);
         assert!(get(&format!("{hf}\\blobs\\a2bf730a")).is_none());
         assert!(get("Users\\hrach\\.cache\\pip").is_some_and(|c| c.has(Cat::Redownload)));
-        assert!(get("Users\\hrach\\.lmstudio\\models\\lmstudio-community\\gemma-4-12b").is_some_and(|c| c.has(Cat::Redownload)));
+        let pip = get("Users\\hrach\\AppData\\Local\\pip\\cache").unwrap();
+        assert_eq!(
+            pip.cats,
+            Cat::Redownload.bit(),
+            "package caches are re-downloadable, not temp"
+        );
+        assert!(get("Users\\hrach\\AppData\\Local\\Yarn\\Cache").is_some_and(|c| c.cats == Cat::Redownload.bit()));
+        // GPU shader caches stay in Temp & cache.
+        assert!(get("Users\\hrach\\AppData\\Local\\NVIDIA\\DXCache").is_some_and(|c| c.cats == Cat::TempCache.bit()));
+        assert!(
+            get("Users\\hrach\\.lmstudio\\models\\lmstudio-community\\gemma-4-12b")
+                .is_some_and(|c| c.has(Cat::Redownload))
+        );
         assert!(get("Users\\hrach\\.expo\\expo-go").is_some_and(|c| c.has(Cat::Redownload)));
 
         // 2. LM Studio's own runtime is locked; the loose copy in Downloads is offered.
@@ -1186,7 +1231,10 @@ mod tests {
         let map = get(&ue_map).unwrap();
         assert!(map.locked);
         assert_eq!(map.note.as_deref(), Some("Unreal project 'TheThreshold'"));
-        assert!(get("Users\\hrach\\Downloads\\Gothic_Cathedral\\Maps\\Gothic_Cathedral.umap").is_some_and(|c| c.has(Cat::Duplicate)));
+        assert!(
+            get("Users\\hrach\\Downloads\\Gothic_Cathedral\\Maps\\Gothic_Cathedral.umap")
+                .is_some_and(|c| c.has(Cat::Duplicate))
+        );
         assert!(get(&format!("{ue}\\Intermediate")).is_some_and(|c| c.has(Cat::DevArtifact)));
         assert!(get(&format!("{ue}\\DerivedDataCache")).is_some_and(|c| c.has(Cat::DevArtifact)));
         assert!(get(&format!("{ue}\\Saved")).is_none());
